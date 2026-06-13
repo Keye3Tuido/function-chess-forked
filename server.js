@@ -12,8 +12,8 @@ const server = PeerServer({
     path: '/',
     // 禁止列出已连接 peer，防止枚举房间号
     allow_discovery: false,
-    // 只允许你自己的游戏域名连接
-    corsOptions: { origin: 'https://keye3tuido.site' },
+    // 只给 fnchess 游戏用，其他域名一律拒绝
+    corsOptions: { origin: 'https://fnchess.keye3tuido.site' },
     alive_timeout: 60000,
     concurrent_limit: 50
 });
