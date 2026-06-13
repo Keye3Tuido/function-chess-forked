@@ -11,7 +11,6 @@ const express = require('express');
 const { ExpressPeerServer } = require('peer');
 
 const PORT = process.env.PORT || 9000;
-const SECRET_PATH = process.env.PEER_PATH || '/fnchess-signal-7xK9m';
 const TURN_USER = process.env.TURN_USERNAME || '';
 const TURN_PASS = process.env.TURN_CREDENTIAL || '';
 
@@ -19,7 +18,7 @@ const app = express();
 const server = require('http').createServer(app);
 
 // ── PeerJS 信令 ──
-app.use(SECRET_PATH, ExpressPeerServer(server, {
+app.use('/', ExpressPeerServer(server, {
     path: '/',
     allow_discovery: false,
     corsOptions: { origin: 'https://fnchess.keye3tuido.site' },
@@ -53,7 +52,7 @@ app.get('/turn-config', (_req, res) => {
 });
 
 server.listen(PORT, () => {
-    console.log(`✅ 信令：${SECRET_PATH}`);
+    console.log(`✅ 信令：/`);
     console.log(`✅ TURN 配置：/turn-config`);
     if (TURN_USER) {
         console.log(`✅ TURN 已配置：${TURN_USER.substring(0, 8)}...`);
