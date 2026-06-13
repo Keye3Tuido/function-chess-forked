@@ -1,12 +1,11 @@
 {
   "name": "fnchess-peer-server",
   "version": "1.0.0",
-  "description": "函数棋 P2P 信令服务器 - 可免费部署到 Render.com",
+  "description": "函数棋 P2P 信令 + TURN 配置服务器",
   "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
+  "scripts": { "start": "node server.js" },
   "dependencies": {
-    "peer": "^0.6.1"
+    "peer": "^0.6.1",
+    "express": "^4.18.2"
   }
 }
