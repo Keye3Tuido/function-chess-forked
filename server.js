@@ -44,6 +44,7 @@ function isAllowedOrigin(req) {
 }
 
 const app = express();
+app.use(express.json());
 const server = require('http').createServer(app);
 
 // ── PeerJS 信令 ──
@@ -114,10 +115,149 @@ app.get('/turn-config', (req, res) => {
     res.json({ iceServers });
 });
 
+// ═══════════════════════════════════════════════════════════════
+// 匹配大厅（SSE 推送 + HTTP 操作）
+// ═══════════════════════════════════════════════════════════════
+
+const lobby = {
+    rooms: new Map(),          // roomCode → { roomCode, rounds, difficulty, createdAt }
+    quickQueue: [],            // [{ ip, res }] 等待快速匹配的客户端
+    sseClients: new Set()      // 当前 SSE 连接的 res 对象
+};
+
+const ROOM_TTL = 2 * 60 * 1000;      // 房间 2 分钟无人加入自动关闭
+const QUICK_TTL = 60 * 1000;      // 快速匹配 60 秒超时（兼容各浏览器 fetch 限制）
+
+// 广播房间列表给所有 SSE 客户端
+function broadcastLobby() {
+    const rooms = Array.from(lobby.rooms.values())
+        .map(r => ({ roomCode: r.roomCode, rounds: r.rounds, difficulty: r.difficulty }));
+    const data = JSON.stringify({ type: 'room_list', rooms, online: lobby.sseClients.size });
+    for (const client of lobby.sseClients) {
+        try { client.write(`data: ${data}\n\n`); } catch (e) { lobby.sseClients.delete(client); }
+    }
+}
+
+// 定期清理过期房间（无人加入则 2 分钟销毁）
+setInterval(() => {
+    const now = Date.now();
+    for (const [code, room] of lobby.rooms) {
+        if (now - room.createdAt > ROOM_TTL) lobby.rooms.delete(code);
+    }
+    broadcastLobby();
+}, 15000);
+
+// ── SSE 流 ──
+app.get('/lobby/stream', (req, res) => {
+    res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'Access-Control-Allow-Origin': 'https://fnchess.keye3tuido.site'
+    });
+    res.write(':ok\n\n');
+    lobby.sseClients.add(res);
+    broadcastLobby();
+    req.on('close', () => { lobby.sseClients.delete(res); broadcastLobby(); });
+});
+
+// ── 创建房间 ──
+app.post('/lobby/create', (req, res) => {
+    const { rounds = 8, difficulty = 'normal' } = req.body || {};
+    if (![4,6,8,10,12,14,16,18,20,22,24].includes(rounds)) return res.status(400).json({ error: '无效的回合数' });
+    if (!['easy','normal','hard','expert'].includes(difficulty)) return res.status(400).json({ error: '无效的难度' });
+    const roomCode = generateRoomCode();
+    lobby.rooms.set(roomCode, { roomCode, rounds, difficulty, createdAt: Date.now() });
+    res.json({ roomCode });
+    broadcastLobby();
+});
+
+// ── 加入房间（立即销毁，只剩 P2P 连接）──
+app.post('/lobby/join', (req, res) => {
+    const { roomCode } = req.body || {};
+    if (!roomCode || roomCode.length !== 6) return res.status(400).json({ error: '无效的房间码' });
+    const room = lobby.rooms.get(roomCode.toUpperCase());
+    if (!room) return res.status(404).json({ error: '房间不存在或已过期' });
+    const info = { roomCode: room.roomCode, rounds: room.rounds, difficulty: room.difficulty };
+    lobby.rooms.delete(roomCode.toUpperCase());  // 立即销毁
+    res.json(info);
+    broadcastLobby();
+});
+
+// ── 快速匹配 ──
+app.post('/lobby/quick', (req, res) => {
+    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+    // 防重复：同一 IP 已在队列中则不重复添加
+    if (lobby.quickQueue.some(e => e.ip === ip)) {
+        return res.status(409).json({ error: '已在匹配队列中' });
+    }
+    // 检查是否有等待中的玩家
+    const other = lobby.quickQueue.shift();
+    if (other && other.ip !== ip) {
+        // 配对成功：生成房间码，直接返回（不存大厅）
+        const roomCode = generateRoomCode();
+        res.json({ matched: true, roomCode, isHost: false });
+        other.res.json({ matched: true, roomCode, isHost: true });
+    } else {
+        // 把前面的人放回去（如果是同一个 IP）
+        if (other) lobby.quickQueue.unshift(other);
+        // 等待匹配
+        const entry = { ip, res, ts: Date.now() };
+        lobby.quickQueue.push(entry);
+        // 超时清理
+        setTimeout(() => {
+            const idx = lobby.quickQueue.indexOf(entry);
+            if (idx >= 0) {
+                lobby.quickQueue.splice(idx, 1);
+                try { res.json({ matched: false, reason: 'timeout' }); } catch (e) {}
+            }
+        }, QUICK_TTL);
+    }
+});
+
+// ── 取消 ──
+app.post('/lobby/cancel', (req, res) => {
+    const { roomCode } = req.body || {};
+    if (roomCode) {
+        lobby.rooms.delete(roomCode.toUpperCase());
+    }
+    // 同时移出快速匹配队列
+    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+    for (let i = lobby.quickQueue.length - 1; i >= 0; i--) {
+        if (lobby.quickQueue[i].ip === ip) lobby.quickQueue.splice(i, 1);
+    }
+    res.json({ ok: true });
+    broadcastLobby();
+});
+
+// ── 注册手动房间（大厅互通）──
+app.post('/lobby/register', (req, res) => {
+    const { roomCode, rounds = 8, difficulty = 'normal' } = req.body || {};
+    if (!roomCode || roomCode.length !== 6) return res.status(400).json({ error: '无效的房间码' });
+    if (!lobby.rooms.has(roomCode.toUpperCase())) {
+        lobby.rooms.set(roomCode.toUpperCase(), {
+            roomCode: roomCode.toUpperCase(), rounds, difficulty,
+            createdAt: Date.now()
+        });
+    }
+    res.json({ ok: true });
+    broadcastLobby();
+});
+
+// ── 房间码生成 ──
+function generateRoomCode() {
+    const chars = 'ABCDEFGHJKMNPRSTUVWXYZ23456789';
+    let code = '';
+    for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+    return lobby.rooms.has(code) ? generateRoomCode() : code;
+}
+
 server.listen(PORT, () => {
     console.log(`✅ 信令：/`);
     console.log(`✅ 令牌：/auth-ticket（${TICKET_TTL/60000}分钟有效）`);
     console.log(`✅ TURN 配置：/turn-config（凭票访问）`);
+    console.log(`✅ 大厅 SSE：/lobby/stream`);
+    console.log(`✅ 大厅 API：/lobby/create /join /quick /cancel`);
     if (TURN_USER) {
         console.log(`✅ TURN 已配置：${TURN_USER.substring(0, 8)}...`);
     } else {
