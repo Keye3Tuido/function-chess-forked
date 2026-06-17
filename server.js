@@ -138,11 +138,15 @@ function broadcastLobby() {
     }
 }
 
-// 定期清理过期房间（无人加入则 2 分钟销毁）
+// 定期清理过期房间 + SSE 心跳
 setInterval(() => {
     const now = Date.now();
     for (const [code, room] of lobby.rooms) {
         if (now - room.createdAt > ROOM_TTL) lobby.rooms.delete(code);
+    }
+    // 心跳：检测并踢掉僵死 SSE 连接
+    for (const client of lobby.sseClients) {
+        try { client.write(':heartbeat\n\n'); } catch (e) { lobby.sseClients.delete(client); }
     }
     broadcastLobby();
 }, 15000);
